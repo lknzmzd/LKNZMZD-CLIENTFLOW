@@ -51,7 +51,9 @@ class ClientFlowTests(unittest.TestCase):
     def test_escaped_html(self):
         client = self.store.add_client("<script>alert(1)</script>")
         self.store.add_job(client,"<img src=x>","1")
-        page = dashboard(self.store)
+        clients, jobs = self.store.snapshot()
+        page = dashboard(({"role":"editor","username":"tester","workspace":"Test"}, clients, jobs, [], []), "test-token")
         self.assertNotIn("<script>",page)
         self.assertNotIn("<img src=x>",page)
         self.assertIn("&lt;script&gt;",page)
+
