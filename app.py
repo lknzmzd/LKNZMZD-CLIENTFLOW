@@ -1,4 +1,4 @@
-"""ClientFlow v0.2 loopback-only browser application."""
+"""ClientFlow v0.3 loopback-only browser application."""
 import argparse
 import getpass
 import re
@@ -13,6 +13,7 @@ from secrets import token_urlsafe, compare_digest
 from urllib.parse import parse_qs
 from clientflow import STAGES, PAYMENTS, money, metrics
 from workspaces import WorkspaceStore, Denied, Unauthenticated, csrf, TTL, copy_database
+from crm_ui import render_crm, parse_filters
 
 HOST, PORT = "127.0.0.1", 8765
 ROOT = Path(__file__).resolve().parent
@@ -36,7 +37,7 @@ def page(title, content, header=""):
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1"><title>{esc(title)} · ClientFlow</title>
     <style>{STYLE}</style></head><body><header>LKNZMZD / CLIENTFLOW {header}</header>
-    <main>{content}<footer>v0.2.0 · Local prototype · Fictional data only</footer></main></body></html>"""
+    <main>{content}<footer>v0.3.0 · Local prototype · Fictional data only</footer></main></body></html>"""
 
 def error_html(error):
     return f'<p role="alert" class="warning">{esc(error)}</p>' if error else ""
@@ -45,27 +46,15 @@ def login_page(token, error=""):
     fields = field("username","Username",maxlength=64,extra='autocomplete="username"') + field("password","Password","password",extra='autocomplete="current-password"')
     return page("Sign in",f'<section class="account"><h1>Sign in</h1><p>Access your business workspace.</p>{error_html(error)}{form("/login",fields,"Sign in",token)}<p>First time? Ask the local operator to create your workspace or account.</p></section>')
 
-def dashboard(data, token, error=""):
-    user, clients, jobs, members, events = data
+def dashboard(data, token, error="", filters=None):
+    user, clients, jobs, members, events = data[:5]
+    interactions, tasks = data[5:] if len(data)==7 else ([],[])
     m = metrics(clients,jobs)
     cards = "".join(f'<article><small>{label}</small><strong>{value}</strong></article>'
                     for label,value in [("Clients",m["clients"]),("Active jobs",m["active"]),
                     ("Unpaid quoted work",money(m["unpaid"])),("Marked paid",money(m["paid"]))])
     can_write = user["role"] != "viewer"
-    directory = "".join(f'<li><b>{esc(c["name"])}</b> {esc(c["contact"])}</li>' for c in clients) or "<li>No clients yet.</li>"
-    forms = ""
-    if can_write:
-        client_options = "".join(f'<option value="{c["id"]}">{esc(c["name"])}</option>' for c in clients)
-        client_form = form("/clients",field("name","Client name",maxlength=120)+'<label>Contact (optional)<input name="contact" maxlength="200"></label>',"Add client",token)
-        job_form = form("/jobs",f'<label>Client<select name="client_id" required>{client_options}</select></label>'+field("title","Job title",maxlength=160)+'<label>Amount (EUR)<input name="amount" type="number" min="0" max="99999999.99" step="0.01" value="0" required></label>',"Add job",token) if clients else '<p>Add a client to begin.</p>'
-        forms = f'<section><h2>New client</h2>{client_form}</section><section><h2>New job</h2>{job_form}</section>'
-    rows = []
-    for job in jobs:
-        status = f'{esc(job["stage"])} · {esc(job["payment"])}'
-        if can_write:
-            fields = f'<input type="hidden" name="id" value="{job["id"]}"><label>Stage<select name="stage">{options(STAGES,job["stage"])}</select></label><label>Payment<select name="payment">{options(PAYMENTS,job["payment"])}</select></label>'
-            status = form("/update",fields,"Save",token)
-        rows.append(f'<tr><td>{esc(job["title"])}</td><td>{esc(job["client_name"])}</td><td>{money(job["amount"])}</td><td>{status}</td></tr>')
+    crm = render_crm(clients,jobs,interactions,tasks,token,can_write,filters)
     team = ""
     if user["role"] == "owner":
         add = form("/members",field("username","Username",maxlength=64,extra='autocomplete="off"')+field("password","Initial password","password",extra='autocomplete="new-password" minlength="12"')+'<label>Role<select name="role"><option>editor</option><option>viewer</option></select></label>',"Create account",token)
@@ -79,12 +68,10 @@ def dashboard(data, token, error=""):
         team = f'<div class="forms admin"><section><h2>Add team member</h2>{add}</section><section class="scroll"><h2>Team accounts</h2><table><thead><tr><th>Username</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody>{"".join(member_rows)}</tbody></table></section></div><section class="scroll admin"><h2>Activity log · last 50</h2><table><thead><tr><th>UTC</th><th>User</th><th>Action</th><th>Record ID</th></tr></thead><tbody>{events_html}</tbody></table></section>'
     change = form("/password",field("current","Current password","password",extra='autocomplete="current-password"') + field("replacement","New password","password",extra='autocomplete="new-password" minlength="12"'),"Change password and sign out",token)
     header = f'<div class="meta"><span class="tag">{esc(user["username"])} · {esc(user["role"])}</span>{form("/logout","","Sign out",token)}</div>'
-    jobs_html = "".join(rows) or '<tr><td colspan="4">No jobs yet.</td></tr>'
     content = f"""<h1 class="workspace">{esc(user["workspace"])}</h1><p>Business overview · EUR {"· read only" if not can_write else ""}</p>{error_html(error)}
-    <div class="cards">{cards}</div><div class="forms">{forms}<section><h2>Client directory</h2><ul>{directory}</ul></section></div>
-    <section class="scroll"><h2>Job pipeline</h2><table><thead><tr><th>Job</th><th>Client</th><th>Amount</th><th>Status</th></tr></thead><tbody>{jobs_html}</tbody></table></section>
+    <div class="cards">{cards}</div>{crm}
     <p>Amounts are manually entered estimates, not invoices or verified revenue.</p>{team}
-    <section class="admin"><details><summary>Account security</summary>{change}</details></section>"""
+    <section class="admin" id="account"><details><summary>Account security</summary>{change}</details></section>"""
     return page("Workspace",content,header)
 
 class LocalServer(HTTPServer):
@@ -142,12 +129,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.valid_host():
             self.send_page(403,"Forbidden")
-        elif self.path != "/":
+        elif self.path.partition("?")[0] != "/":
             self.send_page(404,"Not found")
         else:
             try:
                 token = self.session()
-                self.send_page(200,dashboard(self.server.store.snapshot(token),csrf(token)))
+                data = self.server.store.snapshot(token,extended=True)
+                try:
+                    filters = parse_filters(self.path.partition("?")[2])
+                except ValueError as exc:
+                    self.send_page(400,dashboard(data,csrf(token),str(exc)))
+                    return
+                self.send_page(200,dashboard(data,csrf(token),filters=filters))
             except Unauthenticated:
                 self.send_page(200,login_page(self.server.login_csrf),cookie="")
             except sqlite3.Error:
@@ -162,13 +155,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         token = self.session()
         login = self.path == "/login"
-        routes = {"/login","/logout","/clients","/jobs","/update","/members","/disable","/password"}
+        routes = {"/login","/logout","/clients","/jobs","/update","/members","/disable","/password","/edit-client","/edit-job","/interactions","/tasks","/task-status"}
         if self.path not in routes:
             self.send_page(404,"Not found")
             return
         try:
             lengths = self.headers.get_all("Content-Length",[])
-            if len(lengths) != 1 or not 0 < int(lengths[0]) <= 8192:
+            if len(lengths) != 1 or not 0 < int(lengths[0]) <= 32768:
                 raise ValueError("Invalid request length.")
             fields = parse_qs(self.rfile.read(int(lengths[0])).decode("utf-8"),keep_blank_values=True,max_num_fields=12,errors="strict")
             if any(len(v)!=1 for v in fields.values()):
@@ -206,16 +199,27 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_page(303,"",cookie="",location="/")
                 return
             if self.path == "/clients":
-                store.add_client(token,f["name"],f.get("contact",""))
+                store.add_client(token,f["name"],f.get("contact",""),f.get("company",""),f.get("email",""),f.get("phone",""),f.get("notes",""))
             elif self.path == "/jobs":
-                store.add_job(token,int(f["client_id"]),f["title"],f["amount"])
+                store.add_job(token,int(f["client_id"]),f["title"],f["amount"],f.get("due_date",""),f.get("priority","Normal"),f.get("notes",""))
             elif self.path == "/update":
                 store.update_job(token,int(f["id"]),f["stage"],f["payment"])
+            elif self.path == "/edit-client":
+                store.edit_client(token,int(f["id"]),f["name"],f.get("contact",""),f.get("company",""),f.get("email",""),f.get("phone",""),f.get("notes",""))
+            elif self.path == "/edit-job":
+                store.edit_job(token,int(f["id"]),f["title"],f["amount"],f.get("due_date",""),f.get("priority","Normal"),f.get("notes",""))
+            elif self.path == "/interactions":
+                store.add_interaction(token,int(f["client_id"]),f["channel"],f["occurred_on"],f["body"])
+            elif self.path == "/tasks":
+                store.add_task(token,int(f["job_id"]),f["title"],f["kind"],f.get("due_date",""))
+            elif self.path == "/task-status":
+                store.set_task_completed(token,int(f["id"]),int(f["completed"]))
             elif self.path == "/members":
                 store.add_member(token,f["username"],f["password"],f["role"])
             elif self.path == "/disable":
                 store.disable_member(token,int(f["id"]))
-            self.send_page(303,"",location="/")
+            destination = "/#directory" if self.path in ("/clients","/edit-client","/interactions") else "/#pipeline" if self.path in ("/jobs","/edit-job","/update","/tasks","/task-status") else "/"
+            self.send_page(303,"",location=destination)
         except Unauthenticated:
             self.send_page(401,"Sign in required.",cookie="")
         except Denied as exc:
@@ -227,7 +231,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_page(400,login_page(self.server.login_csrf,message))
             else:
                 try:
-                    self.send_page(400,dashboard(self.server.store.snapshot(token),csrf(token),message))
+                    self.send_page(400,dashboard(self.server.store.snapshot(token,extended=True),csrf(token),message))
                 except Unauthenticated:
                     self.send_page(401,"Sign in required.",cookie="")
         except sqlite3.Error:
@@ -287,3 +291,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

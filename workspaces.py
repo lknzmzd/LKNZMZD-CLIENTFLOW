@@ -8,9 +8,10 @@ import sqlite3
 import time
 from contextlib import contextmanager, closing
 from pathlib import Path
-from clientflow import STAGES, PAYMENTS, clean, cents
+from clientflow import STAGES, PAYMENTS, clean
+from crm import CRMOperations, MIGRATION_3, identifier, client_details, project_details
 
-VERSION = 2
+VERSION = 3
 TTL = 8 * 3600
 ROUNDS = 600_000
 
@@ -40,10 +41,6 @@ def digest(value):
 
 def csrf(token):
     return digest("clientflow-csrf:" + token)
-
-def identifier(value):
-    if not isinstance(value, int) or not 1 <= value <= 2**63 - 1:
-        raise ValueError("Invalid record ID.")
 
 SCHEMA = """
 CREATE TABLE workspaces(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
@@ -89,16 +86,22 @@ def connect(path, readonly=False):
     return db
 
 def validate_database(db):
-    if db.execute("PRAGMA user_version").fetchone()[0] != VERSION:
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version not in (2, VERSION):
         raise ValueError("Unsupported database version.")
     expected = {"workspaces","users","sessions","clients","jobs","audit","legacy_imports"}
+    if version == 3:
+        expected |= {"interactions","tasks"}
+        for table, columns in {"clients":{"company","email","phone","notes"},"jobs":{"due_date","priority","notes"}}.items():
+            if not columns <= {r[1] for r in db.execute(f"PRAGMA table_info({table})")}:
+                raise ValueError("Incomplete CRM database.")
     actual = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not expected <= actual:
         raise ValueError("Incomplete workspace database.")
     if [r[0] for r in db.execute("PRAGMA integrity_check")] != ["ok"] or db.execute("PRAGMA foreign_key_check").fetchone():
         raise ValueError("Database integrity check failed.")
 
-class WorkspaceStore:
+class WorkspaceStore(CRMOperations):
     def __init__(self, path, clock=time.time):
         self.path, self.clock = Path(path), clock
         try:
@@ -112,6 +115,11 @@ class WorkspaceStore:
                         db.execute(part)
             else:
                 validate_database(db)
+            if db.execute("PRAGMA user_version").fetchone()[0] == 2:
+                for part in MIGRATION_3.split(";"):
+                    if part.strip():
+                        db.execute(part)
+            validate_database(db)
 
     @contextmanager
     def tx(self, write=True):
@@ -232,25 +240,25 @@ class WorkspaceStore:
             db.execute("DELETE FROM sessions WHERE user_id=?",(uid,))
             self.audit(db,user,"member_disabled",uid)
 
-    def add_client(self, token, name, contact=""):
-        name, contact = clean(name,"Client name",120), clean(contact,"Contact",200,False)
+    def add_client(self, token, name, contact="", company="", email="", phone="", notes=""):
+        values = client_details(name,contact,company,email,phone,notes)
         with self.tx() as db:
             user = self.actor(db,token,write=True)
-            cid = db.execute("INSERT INTO clients(workspace_id,name,contact) VALUES(?,?,?)",
-                             (user["workspace_id"],name,contact)).lastrowid
+            cid = db.execute("INSERT INTO clients(workspace_id,name,contact,company,email,phone,notes) VALUES(?,?,?,?,?,?,?)",
+                             (user["workspace_id"],*values)).lastrowid
             self.audit(db,user,"client_created",cid)
             return cid
 
-    def add_job(self, token, client_id, title, amount):
+    def add_job(self, token, client_id, title, amount, due_date="", priority="Normal", notes=""):
         identifier(client_id)
-        title, amount = clean(title,"Job title",160), cents(amount)
+        values = project_details(title,amount,due_date,priority,notes)
         with self.tx() as db:
             user = self.actor(db,token,write=True)
             wid = user["workspace_id"]
             if not db.execute("SELECT 1 FROM clients WHERE workspace_id=? AND id=?",(wid,client_id)).fetchone():
                 raise ValueError("Unknown client.")
-            jid = db.execute("""INSERT INTO jobs(workspace_id,client_id,title,amount,stage,payment)
-                VALUES(?,?,?,?,'Inquiry','Unpaid')""",(wid,client_id,title,amount)).lastrowid
+            jid = db.execute("""INSERT INTO jobs(workspace_id,client_id,title,amount,due_date,priority,notes,stage,payment)
+                VALUES(?,?,?,?,?,?,?,'Inquiry','Unpaid')""",(wid,client_id,*values)).lastrowid
             self.audit(db,user,"job_created",jid)
             return jid
 
@@ -266,7 +274,7 @@ class WorkspaceStore:
                 raise ValueError("Unknown job.")
             self.audit(db,user,"job_updated",job_id)
 
-    def snapshot(self, token):
+    def snapshot(self, token, extended=False):
         with self.tx(write=False) as db:
             user = self.actor(db,token)
             wid = user["workspace_id"]
@@ -278,6 +286,12 @@ class WorkspaceStore:
                 members = db.execute("SELECT id,username,role,active FROM users WHERE workspace_id=? ORDER BY id",(wid,)).fetchall()
                 events = db.execute("""SELECT a.created_at,a.action,a.target_id,u.username FROM audit a JOIN users u
                     ON a.workspace_id=u.workspace_id AND a.actor_id=u.id WHERE a.workspace_id=? ORDER BY a.id DESC LIMIT 50""",(wid,)).fetchall()
+            if extended:
+                interactions = db.execute("""SELECT i.*,u.username FROM interactions i JOIN users u
+                    ON u.id=i.actor_id AND u.workspace_id=i.workspace_id
+                    WHERE i.workspace_id=? ORDER BY i.occurred_on DESC,i.id DESC""",(wid,)).fetchall()
+                tasks = db.execute("SELECT * FROM tasks WHERE workspace_id=? ORDER BY completed,due_date='',due_date,id",(wid,)).fetchall()
+                return user, clients, jobs, members, events, interactions, tasks
             return user, clients, jobs, members, events
 
     def import_legacy(self, source, owner_name):
@@ -328,3 +342,4 @@ def copy_database(source, destination, restore=False):
         except BaseException:
             destination.unlink()
             raise
+
